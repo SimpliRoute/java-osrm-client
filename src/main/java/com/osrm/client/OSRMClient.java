@@ -1,6 +1,11 @@
 package com.osrm.client;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -16,7 +21,7 @@ import okhttp3.RequestBody;
 import okhttp3.Response;
 
 
-public class OSRMClient {
+public class OSRMClient implements NeighborsService {
   private static class HttpClientHolder {
     static final OkHttpClient INSTANCE = new Builder()
         .readTimeout(900000, TimeUnit.MILLISECONDS)
@@ -66,12 +71,77 @@ public class OSRMClient {
         .addHeader("Authorization", token)
         .build();
 
+    return execute(request, OSRMDistanceResponse::fromJSON);
+  }
+
+  /**
+   * Calls {@code POST {uri}/table/neighbors/{profile}} with a JSON body
+   * {@code {"locations": ["lat,lon", ...], "k": k, "country": ..., "speedRate": ..., <options keys>}}.
+   * Errors are mapped like {@link #getDistanceMatrix}: a non-2xx answer throws
+   * {@link DistanceMatrixResponseException} and a connection or parsing failure throws
+   * {@link OptimizationDistanceMatrixException}.
+   */
+  @Override
+  public NeighborsResult getNeighbors(List<GeoLocation> locations, int k, double speedRate, String country,
+                                      String token, String profile, String options) {
+    RequestBody body = RequestBody.create(MediaType.parse("application/json"),
+        neighborsBody(locations, k, speedRate, country, options));
+
+    Request request = new Request.Builder()
+        .url(this.uri + "/table/neighbors/" + profile)
+        .post(body)
+        .addHeader("Content-Type", "application/json")
+        .addHeader("Authorization", token)
+        .build();
+
+    return execute(request, NeighborsResult::fromJSON);
+  }
+
+  static String neighborsBody(List<GeoLocation> locations, int k, double speedRate, String country,
+                              String options) {
+    JsonObject json = new JsonObject();
+    JsonObject optionsJson = parseOptions(options);
+    if (optionsJson != null) {
+      for (Map.Entry<String, JsonElement> entry : optionsJson.entrySet()) {
+        json.add(entry.getKey(), entry.getValue());
+      }
+    }
+    JsonArray locs = new JsonArray();
+    for (GeoLocation geoloc : locations) {
+      locs.add(geoloc.getLatLongString());
+    }
+    json.add("locations", locs);
+    json.addProperty("k", k);
+    json.addProperty("country", country);
+    // Same text the form-urlencoded /table call sends ("2.0"), which the proxy maps to a speed rate.
+    json.addProperty("speedRate", String.valueOf(speedRate));
+    return new Gson().toJson(json);
+  }
+
+  private static JsonObject parseOptions(String options) {
+    if (options == null || options.trim().isEmpty()) {
+      return null;
+    }
+    try {
+      JsonElement element = new JsonParser().parse(options);
+      return element.isJsonObject() ? element.getAsJsonObject() : null;
+    } catch (Exception e) {
+      System.out.print("Error parsing OSRM options: " + e.getMessage());
+      return null;
+    }
+  }
+
+  private interface BodyParser<T> {
+    T parse(String body) throws Exception;
+  }
+
+  private <T> T execute(Request request, BodyParser<T> parser) throws OptimizationDistanceMatrixException {
     Response response = null;
     try {
       try {
         response = httpClient().newCall(request).execute();
         if (response.isSuccessful()) {
-          return OSRMDistanceResponse.fromJSON(response.body().string());
+          return parser.parse(response.body().string());
         }
       } catch (Exception e) {
         System.out.print(e.getMessage());
